@@ -1,0 +1,327 @@
+package com.simplecam
+
+import android.Manifest
+import android.content.Intent
+import android.content.ContentValues
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.provider.MediaStore
+import android.view.WindowManager
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.Preview
+import androidx.camera.core.ZoomState
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.MediaStoreOutputOptions
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.VideoRecordEvent
+import androidx.core.content.ContextCompat
+import com.simplecam.databinding.ActivityMainBinding
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+
+@OptIn(ExperimentalCamera2Interop::class)
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var binding: ActivityMainBinding
+    private lateinit var cameraExecutor: ExecutorService
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var camera: Camera? = null
+    private var imageCapture: ImageCapture? = null
+    private var videoCapture: VideoCapture<Recorder>? = null
+    private var recording: Recording? = null
+
+    private var useFrontCamera = false
+    private var videoMode = false
+    private var selectedZoom = 1f
+    private var applyZoomWhenStateAvailable = false
+    private var boundToUltraWideCamera = false
+    private var photoCaptureInProgress = false
+
+    /** A55's rear ultra-wide Camera2 device, verified from the attached phone. */
+    private val ultraWideCameraId = "2"
+
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { permissions ->
+        if (permissions[Manifest.permission.CAMERA] == true) {
+            startCamera()
+        } else {
+            binding.statusText.setText(R.string.camera_permission_required)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        cameraExecutor = Executors.newSingleThreadExecutor()
+        setUpControls()
+
+        if (hasCameraPermission()) {
+            startCamera()
+        } else {
+            permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
+        }
+    }
+
+    private fun setUpControls() = with(binding) {
+        photoModeButton.isChecked = true
+        zoomOneButton.isChecked = true
+
+        cameraSwitchButton.setOnClickListener {
+            if (recording != null) return@setOnClickListener
+            useFrontCamera = !useFrontCamera
+            bindCameraUseCases()
+        }
+        settingsButton.setOnClickListener {
+            startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
+        }
+        captureToggleGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked || recording != null) return@addOnButtonCheckedListener
+            videoMode = checkedId == R.id.videoModeButton
+            updateShutterText()
+        }
+        zoomToggleGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            selectedZoom = when (checkedId) {
+                R.id.zoomHalfButton -> 0.5f
+                R.id.zoomTwoButton -> 2f
+                else -> 1f
+            }
+            // 0.5× uses another physical camera.  Compare the requested lens with
+            // the lens that is currently bound, so 1×/2× rebind back to the main camera.
+            if (cameraUsesUltraWide() != boundToUltraWideCamera) {
+                bindCameraUseCases()
+            } else {
+                applySelectedZoom()
+            }
+        }
+        shutterButton.setOnClickListener {
+            if (videoMode) toggleRecording() else takePhoto()
+        }
+    }
+
+    private fun startCamera() {
+        binding.statusText.setText(R.string.status_starting_camera)
+        val future = ProcessCameraProvider.getInstance(this)
+        future.addListener({
+            cameraProvider = future.get()
+            bindCameraUseCases()
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    private fun bindCameraUseCases() {
+        val provider = cameraProvider ?: return
+        if (recording != null) return
+
+        val shouldUseUltraWide = cameraUsesUltraWide()
+        val selector = if (shouldUseUltraWide) {
+            CameraSelector.Builder()
+                .addCameraFilter { cameraInfos ->
+                    cameraInfos.filter { cameraInfo ->
+                        Camera2CameraInfo.from(cameraInfo).cameraId == ultraWideCameraId
+                    }
+                }
+                .build()
+        } else {
+            CameraSelector.Builder()
+                .requireLensFacing(
+                    if (useFrontCamera) CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK,
+                )
+                .build()
+        }
+        val preview = Preview.Builder().build().also {
+            it.surfaceProvider = binding.previewView.surfaceProvider
+        }
+        imageCapture = ImageCapture.Builder()
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .build()
+        val recorder = Recorder.Builder()
+            .setQualitySelector(QualitySelector.from(Quality.HD))
+            .build()
+        videoCapture = VideoCapture.withOutput(recorder)
+
+        try {
+            provider.unbindAll()
+            applyZoomWhenStateAvailable = true
+            camera = provider.bindToLifecycle(this, selector, preview, imageCapture, videoCapture)
+            boundToUltraWideCamera = shouldUseUltraWide
+            camera?.cameraInfo?.zoomState?.observe(this) { state ->
+                updateZoomButtons(state)
+                // setZoomRatio() emits a new ZoomState. Applying it for every emission
+                // creates an endless CameraX session-update loop and eventually OOMs.
+                if (applyZoomWhenStateAvailable) {
+                    applyZoomWhenStateAvailable = false
+                    applySelectedZoom()
+                }
+            }
+            binding.statusText.setText(R.string.status_ready)
+        } catch (error: Exception) {
+            binding.statusText.setText(R.string.status_error)
+            Toast.makeText(this, error.message ?: getString(R.string.status_error), Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun updateZoomButtons(state: ZoomState) = with(binding) {
+        zoomHalfButton.isEnabled = !useFrontCamera && hasUltraWideCamera()
+        zoomOneButton.isEnabled = state.minZoomRatio <= 1f && state.maxZoomRatio >= 1f
+        zoomTwoButton.isEnabled = state.maxZoomRatio >= 2f
+
+        val selectedIsAvailable = when (selectedZoom) {
+            0.5f -> zoomHalfButton.isEnabled
+            2f -> zoomTwoButton.isEnabled
+            else -> zoomOneButton.isEnabled
+        }
+        if (!selectedIsAvailable) {
+            selectedZoom = 1f
+            zoomOneButton.isChecked = true
+        }
+    }
+
+    private fun applySelectedZoom() {
+        val zoomState = camera?.cameraInfo?.zoomState?.value ?: return
+        // The ultra-wide device is already the desired 0.5× field of view.
+        val requestedZoom = if (cameraUsesUltraWide()) 1f else selectedZoom
+        val allowedZoom = requestedZoom.coerceIn(zoomState.minZoomRatio, zoomState.maxZoomRatio)
+        camera?.cameraControl?.setZoomRatio(allowedZoom)
+    }
+
+    private fun cameraUsesUltraWide() = !useFrontCamera && selectedZoom == 0.5f
+
+    private fun hasUltraWideCamera(): Boolean {
+        val provider = cameraProvider ?: return false
+        return provider.availableCameraInfos.any { cameraInfo ->
+            Camera2CameraInfo.from(cameraInfo).cameraId == ultraWideCameraId
+        }
+    }
+
+    private fun takePhoto() {
+        if (photoCaptureInProgress) return
+        val capture = imageCapture ?: return
+        photoCaptureInProgress = true
+        setShutterActive(true)
+        setControlsEnabled(false)
+        val name = "SimpleCam_${timestamp()}"
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/SimpleCam")
+        }
+        val output = ImageCapture.OutputFileOptions.Builder(
+            contentResolver,
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            values,
+        ).build()
+
+        capture.takePicture(output, cameraExecutor, object : ImageCapture.OnImageSavedCallback {
+            override fun onImageSaved(result: ImageCapture.OutputFileResults) {
+                runOnUiThread {
+                    photoCaptureInProgress = false
+                    setShutterActive(false)
+                    setControlsEnabled(true)
+                    binding.statusText.setText(R.string.status_photo_saved)
+                }
+            }
+
+            override fun onError(error: ImageCaptureException) {
+                runOnUiThread {
+                    photoCaptureInProgress = false
+                    setShutterActive(false)
+                    setControlsEnabled(true)
+                    binding.statusText.setText(R.string.status_error)
+                    Toast.makeText(this@MainActivity, error.message, Toast.LENGTH_LONG).show()
+                }
+            }
+        })
+    }
+
+    private fun toggleRecording() {
+        val activeRecording = recording
+        if (activeRecording != null) {
+            activeRecording.stop()
+            return
+        }
+        val capture = videoCapture ?: return
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "SimpleCam_${timestamp()}")
+            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/SimpleCam")
+        }
+        val output = MediaStoreOutputOptions.Builder(
+            contentResolver,
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+        ).setContentValues(values).build()
+
+        val pending = capture.output.prepareRecording(this, output)
+        val prepared = if (hasAudioPermission()) pending.withAudioEnabled() else pending
+        recording = prepared.start(ContextCompat.getMainExecutor(this)) { event ->
+            when (event) {
+                is VideoRecordEvent.Start -> {
+                    binding.statusText.setText(R.string.status_recording)
+                    binding.shutterButton.text = "停止录像"
+                    setShutterActive(true)
+                    setControlsEnabled(false)
+                }
+                is VideoRecordEvent.Finalize -> {
+                    recording = null
+                    binding.statusText.setText(R.string.status_video_saved)
+                    setShutterActive(false)
+                    updateShutterText()
+                    setControlsEnabled(true)
+                    if (event.hasError()) {
+                        Toast.makeText(this, event.error.toString(), Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun setControlsEnabled(enabled: Boolean) = with(binding) {
+        cameraSwitchButton.isEnabled = enabled
+        settingsButton.isEnabled = enabled
+        captureToggleGroup.isEnabled = enabled
+        zoomToggleGroup.isEnabled = enabled
+        photoModeButton.isEnabled = enabled
+        videoModeButton.isEnabled = enabled
+        camera?.cameraInfo?.zoomState?.value?.let(::updateZoomButtons)
+    }
+
+    private fun updateShutterText() {
+        binding.shutterButton.text = if (videoMode) "开始录像" else "拍照"
+    }
+
+    private fun setShutterActive(active: Boolean) {
+        binding.shutterButton.isActivated = active
+    }
+
+    private fun hasCameraPermission() =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+    private fun hasAudioPermission() =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    private fun timestamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+
+    override fun onDestroy() {
+        super.onDestroy()
+        recording?.close()
+        cameraExecutor.shutdown()
+    }
+}

@@ -1,0 +1,28 @@
+# Android Studio / IntelliJ
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# Gradle and build output
+.gradle/
+build/
+**/build/
+
+# Local Android SDK configuration
+local.properties
+
+# Native build output
+.cxx/
+.externalNativeBuild/
+
+# Android packaging and profiling output
+*.apk
+*.aab
+*.ap_
+*.hprof
+captures/
+
+# OS files
+.DS_Store
+Thumbs.db
