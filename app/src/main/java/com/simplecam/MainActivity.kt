@@ -5,7 +5,11 @@ import android.content.Intent
 import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
+import android.util.Log
+import android.view.KeyEvent
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -51,6 +55,28 @@ class MainActivity : AppCompatActivity() {
     private var applyZoomWhenStateAvailable = false
     private var boundToUltraWideCamera = false
     private var photoCaptureInProgress = false
+    private var resumeRecordingAfterLensSwitch = false
+    private var volumeDownLongPressTriggered = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private data class CapturePreset(
+        val isVideo: Boolean,
+        val zoom: Float,
+    )
+
+    private val capturePresets = listOf(
+        CapturePreset(isVideo = false, zoom = 0.5f),
+        CapturePreset(isVideo = false, zoom = 1f),
+        CapturePreset(isVideo = false, zoom = 2f),
+        CapturePreset(isVideo = true, zoom = 0.5f),
+        CapturePreset(isVideo = true, zoom = 1f),
+        CapturePreset(isVideo = true, zoom = 2f),
+    )
+
+    private val volumeDownLongPress = Runnable {
+        volumeDownLongPressTriggered = true
+        cycleCapturePreset(reverse = true)
+    }
 
     /** A55's rear ultra-wide Camera2 device, verified from the attached phone. */
     private val ultraWideCameraId = "2"
@@ -105,6 +131,9 @@ class MainActivity : AppCompatActivity() {
                 R.id.zoomTwoButton -> 2f
                 else -> 1f
             }
+            // While recording, only the preset handler can change zoom because it
+            // must decide whether a physical-lens rebind is required.
+            if (recording != null) return@addOnButtonCheckedListener
             // 0.5× uses another physical camera.  Compare the requested lens with
             // the lens that is currently bound, so 1×/2× rebind back to the main camera.
             if (cameraUsesUltraWide() != boundToUltraWideCamera) {
@@ -114,9 +143,104 @@ class MainActivity : AppCompatActivity() {
             }
         }
         shutterButton.setOnClickListener {
-            if (videoMode) toggleRecording() else takePhoto()
+            performShutterAction()
         }
     }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        when (keyCode) {
+            KeyEvent.KEYCODE_VOLUME_UP -> {
+                // Ignore long-press repeats: each physical press is one shutter action.
+                if (event.repeatCount == 0) performShutterAction()
+                return true
+            }
+
+            KeyEvent.KEYCODE_VOLUME_DOWN -> {
+                if (event.repeatCount == 0) {
+                    volumeDownLongPressTriggered = false
+                    if (event.isLongPress) {
+                        // Also support injected accessibility / ADB long-press events.
+                        volumeDownLongPress.run()
+                    } else {
+                        mainHandler.postDelayed(volumeDownLongPress, LONG_PRESS_TIMEOUT_MS)
+                    }
+                }
+                return true
+            }
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            mainHandler.removeCallbacks(volumeDownLongPress)
+            if (!volumeDownLongPressTriggered) cycleCapturePreset(reverse = false)
+            volumeDownLongPressTriggered = false
+            return true
+        }
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
+    }
+
+    private fun performShutterAction() {
+        if (resumeRecordingAfterLensSwitch) return
+        if (videoMode) toggleRecording() else takePhoto()
+    }
+
+    private fun cycleCapturePreset(reverse: Boolean) {
+        if (photoCaptureInProgress || resumeRecordingAfterLensSwitch) return
+
+        if (recording != null) {
+            cycleRecordingPreset(reverse)
+            return
+        }
+
+        val currentIndex = capturePresets.indexOfFirst { preset ->
+            preset.isVideo == videoMode && preset.zoom == selectedZoom
+        }.takeIf { it >= 0 } ?: 0
+        val next = capturePresets[advanceIndex(currentIndex, capturePresets.size, reverse)]
+
+        binding.captureToggleGroup.check(
+            if (next.isVideo) R.id.videoModeButton else R.id.photoModeButton,
+        )
+        binding.zoomToggleGroup.check(
+            when (next.zoom) {
+                0.5f -> R.id.zoomHalfButton
+                2f -> R.id.zoomTwoButton
+                else -> R.id.zoomOneButton
+            },
+        )
+    }
+
+    private fun cycleRecordingPreset(reverse: Boolean) {
+        val videoPresets = capturePresets.filter { it.isVideo }
+        val currentIndex = videoPresets.indexOfFirst { it.zoom == selectedZoom }
+            .takeIf { it >= 0 } ?: 0
+        val next = videoPresets[advanceIndex(currentIndex, videoPresets.size, reverse)]
+        val needsLensSwitch = (next.zoom == 0.5f) != boundToUltraWideCamera
+
+        binding.zoomToggleGroup.check(
+            when (next.zoom) {
+                0.5f -> R.id.zoomHalfButton
+                2f -> R.id.zoomTwoButton
+                else -> R.id.zoomOneButton
+            },
+        )
+
+        if (needsLensSwitch) {
+            // CameraX must finish a recording before it can bind another physical lens.
+            resumeRecordingAfterLensSwitch = true
+            binding.statusText.text = "正在切换镜头…"
+            recording?.stop()
+        } else {
+            applySelectedZoom()
+        }
+    }
+
+    private fun advanceIndex(index: Int, size: Int, reverse: Boolean): Int =
+        if (reverse) (index - 1 + size) % size else (index + 1) % size
 
     private fun startCamera() {
         binding.statusText.setText(R.string.status_starting_camera)
@@ -174,6 +298,7 @@ class MainActivity : AppCompatActivity() {
             }
             binding.statusText.setText(R.string.status_ready)
         } catch (error: Exception) {
+            Log.e(TAG, "Failed to bind camera use cases", error)
             binding.statusText.setText(R.string.status_error)
             Toast.makeText(this, error.message ?: getString(R.string.status_error), Toast.LENGTH_LONG).show()
         }
@@ -217,6 +342,7 @@ class MainActivity : AppCompatActivity() {
         val capture = imageCapture ?: return
         photoCaptureInProgress = true
         setShutterActive(true)
+        binding.shutterButton.text = "拍照中"
         setControlsEnabled(false)
         val name = "SimpleCam_${timestamp()}"
         val values = ContentValues().apply {
@@ -235,15 +361,18 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     photoCaptureInProgress = false
                     setShutterActive(false)
+                    updateShutterText()
                     setControlsEnabled(true)
                     binding.statusText.setText(R.string.status_photo_saved)
                 }
             }
 
             override fun onError(error: ImageCaptureException) {
+                Log.e(TAG, "Photo capture failed", error)
                 runOnUiThread {
                     photoCaptureInProgress = false
                     setShutterActive(false)
+                    updateShutterText()
                     setControlsEnabled(true)
                     binding.statusText.setText(R.string.status_error)
                     Toast.makeText(this@MainActivity, error.message, Toast.LENGTH_LONG).show()
@@ -258,6 +387,10 @@ class MainActivity : AppCompatActivity() {
             activeRecording.stop()
             return
         }
+        startRecording()
+    }
+
+    private fun startRecording() {
         val capture = videoCapture ?: return
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "SimpleCam_${timestamp()}")
@@ -274,19 +407,32 @@ class MainActivity : AppCompatActivity() {
         recording = prepared.start(ContextCompat.getMainExecutor(this)) { event ->
             when (event) {
                 is VideoRecordEvent.Start -> {
+                    resumeRecordingAfterLensSwitch = false
                     binding.statusText.setText(R.string.status_recording)
                     binding.shutterButton.text = "停止录像"
                     setShutterActive(true)
                     setControlsEnabled(false)
                 }
                 is VideoRecordEvent.Finalize -> {
+                    val shouldResume = resumeRecordingAfterLensSwitch && !event.hasError()
                     recording = null
-                    binding.statusText.setText(R.string.status_video_saved)
-                    setShutterActive(false)
-                    updateShutterText()
-                    setControlsEnabled(true)
                     if (event.hasError()) {
+                        Log.e(TAG, "Video recording failed with error ${event.error}")
                         Toast.makeText(this, event.error.toString(), Toast.LENGTH_LONG).show()
+                    }
+                    if (shouldResume) {
+                        bindCameraUseCases()
+                        // Allow the rebound Samsung camera pipeline one frame before
+                        // preparing the next video segment.
+                        binding.root.postDelayed({
+                            if (!isFinishing && !isDestroyed) startRecording()
+                        }, LENS_SWITCH_RESUME_DELAY_MS)
+                    } else {
+                        resumeRecordingAfterLensSwitch = false
+                        binding.statusText.setText(R.string.status_video_saved)
+                        setShutterActive(false)
+                        updateShutterText()
+                        setControlsEnabled(true)
                     }
                 }
             }
@@ -317,11 +463,18 @@ class MainActivity : AppCompatActivity() {
     private fun hasAudioPermission() =
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
-    private fun timestamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+    private fun timestamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
 
     override fun onDestroy() {
         super.onDestroy()
+        mainHandler.removeCallbacks(volumeDownLongPress)
         recording?.close()
         cameraExecutor.shutdown()
+    }
+
+    private companion object {
+        const val TAG = "SimpleCam"
+        const val LONG_PRESS_TIMEOUT_MS = 500L
+        const val LENS_SWITCH_RESUME_DELAY_MS = 350L
     }
 }
