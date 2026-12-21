@@ -14,7 +14,9 @@ import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.Surface
+import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -72,6 +74,9 @@ class MainActivity : AppCompatActivity() {
     private var photoShutterFlashToken = 0
     private var resumeRecordingAfterLensSwitch = false
     private var presetKeyLongPressTriggered = false
+    private var cameraSleeping = false
+    private var consumeWakeTouchSequence = false
+    private var wakeConsumedKeyCode: Int? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var displayManager: DisplayManager
     private var lastDisplayRotation = Surface.ROTATION_0
@@ -114,6 +119,15 @@ class MainActivity : AppCompatActivity() {
     private val presetKeyLongPress = Runnable {
         presetKeyLongPressTriggered = true
         cycleCapturePreset(reverse = true)
+    }
+
+    private val inactivitySleep = Runnable {
+        // Do not interrupt a write, lens-switch continuation, or active recording.
+        if (recording != null || photoCaptureInProgress || resumeRecordingAfterLensSwitch) {
+            resetInactivityTimer()
+        } else {
+            sleepCamera()
+        }
     }
 
     /** A55's rear ultra-wide Camera2 device, verified from the attached phone. */
@@ -489,11 +503,47 @@ class MainActivity : AppCompatActivity() {
             updateModeLayout()
             updateUseCaseTargetRotation()
         }
+        resetInactivityTimer()
     }
 
     override fun onPause() {
         displayManager.unregisterDisplayListener(displayListener)
+        mainHandler.removeCallbacks(inactivitySleep)
         super.onPause()
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (consumeWakeTouchSequence) {
+            if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                consumeWakeTouchSequence = false
+            }
+            return true
+        }
+        if (cameraSleeping) {
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                consumeWakeTouchSequence = true
+                wakeCamera()
+            }
+            return true
+        }
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) resetInactivityTimer()
+        return super.dispatchTouchEvent(event)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (wakeConsumedKeyCode == event.keyCode) {
+            if (event.action == KeyEvent.ACTION_UP) wakeConsumedKeyCode = null
+            return true
+        }
+        if (cameraSleeping) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                wakeConsumedKeyCode = event.keyCode
+                wakeCamera()
+            }
+            return true
+        }
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) resetInactivityTimer()
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
@@ -604,15 +654,17 @@ class MainActivity : AppCompatActivity() {
         if (reverse) (index - 1 + size) % size else (index + 1) % size
 
     private fun startCamera() {
+        if (cameraSleeping) return
         binding.statusText.setText(R.string.status_starting_camera)
         val future = ProcessCameraProvider.getInstance(this)
         future.addListener({
             cameraProvider = future.get()
-            bindCameraUseCases()
+            if (!cameraSleeping) bindCameraUseCases()
         }, ContextCompat.getMainExecutor(this))
     }
 
     private fun bindCameraUseCases() {
+        if (cameraSleeping) return
         val provider = cameraProvider ?: return
         if (recording != null) return
         val targetRotation = binding.previewView.display?.rotation ?: Surface.ROTATION_0
@@ -699,6 +751,41 @@ class MainActivity : AppCompatActivity() {
             binding.statusText.setText(R.string.status_error)
             Toast.makeText(this, error.message ?: getString(R.string.status_error), Toast.LENGTH_LONG).show()
         }
+    }
+
+    private fun resetInactivityTimer() {
+        mainHandler.removeCallbacks(inactivitySleep)
+        val timeoutMs = rotationPreferences.getLong(
+            CameraPreferences.CAMERA_IDLE_TIMEOUT_MS,
+            DEFAULT_CAMERA_IDLE_TIMEOUT_MS,
+        )
+        if (!cameraSleeping && timeoutMs > 0L) {
+            mainHandler.postDelayed(inactivitySleep, timeoutMs)
+        }
+    }
+
+    private fun sleepCamera() {
+        if (cameraSleeping || recording != null || photoCaptureInProgress || resumeRecordingAfterLensSwitch) return
+        cameraSleeping = true
+        mainHandler.removeCallbacks(presetKeyLongPress)
+        presetKeyLongPressTriggered = false
+        cameraProvider?.unbindAll()
+        camera = null
+        previewUseCase = null
+        imageCapture = null
+        videoCapture = null
+        binding.sleepOverlay.visibility = View.VISIBLE
+        binding.sleepMessage.visibility = View.VISIBLE
+        binding.statusText.setText(R.string.status_camera_sleeping)
+    }
+
+    private fun wakeCamera() {
+        if (!cameraSleeping) return
+        cameraSleeping = false
+        binding.sleepOverlay.visibility = View.GONE
+        binding.sleepMessage.visibility = View.GONE
+        startCamera()
+        resetInactivityTimer()
     }
 
     private fun updateZoomButtons(state: ZoomState) = with(binding) {
@@ -883,6 +970,7 @@ class MainActivity : AppCompatActivity() {
                         setShutterActive(false)
                         updateShutterText()
                         setControlsEnabled(true)
+                        resetInactivityTimer()
                     }
                 }
             }
@@ -931,6 +1019,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         mainHandler.removeCallbacks(presetKeyLongPress)
+        mainHandler.removeCallbacks(inactivitySleep)
         recording?.close()
         cameraExecutor.shutdown()
     }
@@ -948,6 +1037,7 @@ class MainActivity : AppCompatActivity() {
         const val LENS_SWITCH_RESUME_DELAY_MS = 350L
         const val MAX_PENDING_PHOTOS = 5
         const val PHOTO_SHUTTER_FLASH_MS = 120L
+        const val DEFAULT_CAMERA_IDLE_TIMEOUT_MS = 2 * 60 * 1_000L
         const val NANOS_PER_SECOND = 1_000_000_000L
         const val STATE_USE_FRONT_CAMERA = "use_front_camera"
         const val STATE_VIDEO_MODE = "video_mode"

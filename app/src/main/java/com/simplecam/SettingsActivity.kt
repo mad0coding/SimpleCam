@@ -3,6 +3,7 @@ package com.simplecam
 import android.os.Bundle
 import android.view.Surface
 import android.view.WindowManager
+import android.widget.PopupMenu
 import androidx.appcompat.app.AppCompatActivity
 import com.simplecam.databinding.ActivitySettingsBinding
 
@@ -48,6 +49,42 @@ class SettingsActivity : AppCompatActivity() {
                 .apply()
             applyKeepScreenOn(enabled)
         }
+
+        val sleepTimeouts = listOf(
+            SleepTimeout(30_000L, "30 秒"),
+            SleepTimeout(60_000L, "1 分钟"),
+            SleepTimeout(DEFAULT_CAMERA_IDLE_TIMEOUT_MS, "2 分钟"),
+            SleepTimeout(5 * 60_000L, "5 分钟"),
+            SleepTimeout(0L, "永不休眠"),
+        )
+        fun updateSleepTimeoutLabel(timeoutMs: Long) {
+            binding.sleepTimeoutButton.text = sleepTimeouts
+                .firstOrNull { it.timeoutMs == timeoutMs }
+                ?.label
+                ?: "2 分钟"
+        }
+        updateSleepTimeoutLabel(
+            preferences.getLong(
+                CameraPreferences.CAMERA_IDLE_TIMEOUT_MS,
+                DEFAULT_CAMERA_IDLE_TIMEOUT_MS,
+            ),
+        )
+        binding.sleepTimeoutButton.setOnClickListener { button ->
+            PopupMenu(this, button).apply {
+                sleepTimeouts.forEachIndexed { index, timeout ->
+                    menu.add(0, index, index, timeout.label)
+                }
+                setOnMenuItemClickListener { item ->
+                    val timeout = sleepTimeouts[item.itemId]
+                    preferences.edit()
+                        .putLong(CameraPreferences.CAMERA_IDLE_TIMEOUT_MS, timeout.timeoutMs)
+                        .apply()
+                    updateSleepTimeoutLabel(timeout.timeoutMs)
+                    true
+                }
+                show()
+            }
+        }
     }
 
     private fun applyKeepScreenOn(enabled: Boolean) {
@@ -56,5 +93,14 @@ class SettingsActivity : AppCompatActivity() {
         } else {
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
+    }
+
+    private data class SleepTimeout(
+        val timeoutMs: Long,
+        val label: String,
+    )
+
+    private companion object {
+        const val DEFAULT_CAMERA_IDLE_TIMEOUT_MS = 2 * 60 * 1_000L
     }
 }

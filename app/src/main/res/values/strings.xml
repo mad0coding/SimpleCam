@@ -3,6 +3,7 @@
     <string name="app_name">SimpleCam</string>
     <string name="camera_permission_required">需要相机权限才能显示取景画面。</string>
     <string name="status_starting_camera">正在启动相机…</string>
+    <string name="status_camera_sleeping">已休眠</string>
     <string name="status_ready">已就绪</string>
     <string name="status_photo_saved">照片已保存</string>
     <string name="status_video_saved">视频已保存</string>
