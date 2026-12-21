@@ -71,7 +71,7 @@ class MainActivity : AppCompatActivity() {
     private var pendingPhotoCount = 0
     private var photoShutterFlashToken = 0
     private var resumeRecordingAfterLensSwitch = false
-    private var volumeDownLongPressTriggered = false
+    private var presetKeyLongPressTriggered = false
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var displayManager: DisplayManager
     private var lastDisplayRotation = Surface.ROTATION_0
@@ -80,6 +80,7 @@ class MainActivity : AppCompatActivity() {
     }
     private var autoRotateEnabled = true
     private var lockedRotation = Surface.ROTATION_0
+    private var swapVolumeKeys = false
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) = Unit
@@ -110,8 +111,8 @@ class MainActivity : AppCompatActivity() {
         CapturePreset(isVideo = true, zoom = 2f),
     )
 
-    private val volumeDownLongPress = Runnable {
-        volumeDownLongPressTriggered = true
+    private val presetKeyLongPress = Runnable {
+        presetKeyLongPressTriggered = true
         cycleCapturePreset(reverse = true)
     }
 
@@ -137,6 +138,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         refreshRotationPreference()
+        refreshVolumeKeyPreference()
         hideStatusBar()
 
         displayManager = getSystemService(DisplayManager::class.java)
@@ -427,6 +429,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** Re-read the setting after returning from the settings screen. */
+    private fun refreshVolumeKeyPreference() {
+        swapVolumeKeys = rotationPreferences.getBoolean(CameraPreferences.SWAP_VOLUME_KEYS, false)
+    }
+
     private fun orientationForRotation(rotation: Int): Int = when (rotation) {
         Surface.ROTATION_90 -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         Surface.ROTATION_180 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
@@ -465,6 +472,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshRotationPreference()
+        refreshVolumeKeyPreference()
         hideStatusBar()
         displayManager.registerDisplayListener(displayListener, mainHandler)
         binding.root.post {
@@ -480,20 +488,20 @@ class MainActivity : AppCompatActivity() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         when (keyCode) {
-            KeyEvent.KEYCODE_VOLUME_UP -> {
+            shutterVolumeKey() -> {
                 // Ignore long-press repeats: each physical press is one shutter action.
                 if (event.repeatCount == 0) performShutterAction()
                 return true
             }
 
-            KeyEvent.KEYCODE_VOLUME_DOWN -> {
+            presetVolumeKey() -> {
                 if (event.repeatCount == 0) {
-                    volumeDownLongPressTriggered = false
+                    presetKeyLongPressTriggered = false
                     if (event.isLongPress) {
                         // Also support injected accessibility / ADB long-press events.
-                        volumeDownLongPress.run()
+                        presetKeyLongPress.run()
                     } else {
-                        mainHandler.postDelayed(volumeDownLongPress, LONG_PRESS_TIMEOUT_MS)
+                        mainHandler.postDelayed(presetKeyLongPress, LONG_PRESS_TIMEOUT_MS)
                     }
                 }
                 return true
@@ -503,16 +511,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
-            mainHandler.removeCallbacks(volumeDownLongPress)
-            if (!volumeDownLongPressTriggered) cycleCapturePreset(reverse = false)
-            volumeDownLongPressTriggered = false
+        if (keyCode == presetVolumeKey()) {
+            mainHandler.removeCallbacks(presetKeyLongPress)
+            if (!presetKeyLongPressTriggered) cycleCapturePreset(reverse = false)
+            presetKeyLongPressTriggered = false
             return true
         }
-        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+        if (keyCode == shutterVolumeKey()) {
             return true
         }
         return super.onKeyUp(keyCode, event)
+    }
+
+    private fun shutterVolumeKey(): Int = if (swapVolumeKeys) {
+        KeyEvent.KEYCODE_VOLUME_DOWN
+    } else {
+        KeyEvent.KEYCODE_VOLUME_UP
+    }
+
+    private fun presetVolumeKey(): Int = if (swapVolumeKeys) {
+        KeyEvent.KEYCODE_VOLUME_UP
+    } else {
+        KeyEvent.KEYCODE_VOLUME_DOWN
     }
 
     private fun performShutterAction() {
@@ -900,7 +920,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        mainHandler.removeCallbacks(volumeDownLongPress)
+        mainHandler.removeCallbacks(presetKeyLongPress)
         recording?.close()
         cameraExecutor.shutdown()
     }

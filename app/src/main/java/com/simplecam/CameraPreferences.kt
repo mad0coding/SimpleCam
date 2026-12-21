@@ -5,4 +5,5 @@ object CameraPreferences {
     const val NAME = "simple_cam_preferences"
     const val AUTO_ROTATE = "auto_rotate"
     const val LOCKED_ROTATION = "locked_rotation"
+    const val SWAP_VOLUME_KEYS = "swap_volume_keys"
 }

@@ -27,5 +27,14 @@ class SettingsActivity : AppCompatActivity() {
                 }
                 .apply()
         }
+        binding.swapVolumeKeysSwitch.isChecked = preferences.getBoolean(
+            CameraPreferences.SWAP_VOLUME_KEYS,
+            false,
+        )
+        binding.swapVolumeKeysSwitch.setOnCheckedChangeListener { _, enabled ->
+            preferences.edit()
+                .putBoolean(CameraPreferences.SWAP_VOLUME_KEYS, enabled)
+                .apply()
+        }
     }
 }
