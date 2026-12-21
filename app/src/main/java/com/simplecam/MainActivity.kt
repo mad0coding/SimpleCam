@@ -10,6 +10,7 @@ import android.hardware.display.DisplayManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
 import android.view.KeyEvent
@@ -20,6 +21,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ExperimentalZeroShutterLag
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
@@ -48,7 +50,7 @@ import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
-@OptIn(ExperimentalCamera2Interop::class)
+@OptIn(ExperimentalCamera2Interop::class, ExperimentalZeroShutterLag::class)
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
@@ -66,6 +68,8 @@ class MainActivity : AppCompatActivity() {
     private var applyZoomWhenStateAvailable = false
     private var boundToUltraWideCamera = false
     private var photoCaptureInProgress = false
+    private var pendingPhotoCount = 0
+    private var photoShutterFlashToken = 0
     private var resumeRecordingAfterLensSwitch = false
     private var volumeDownLongPressTriggered = false
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -633,7 +637,9 @@ class MainActivity : AppCompatActivity() {
             } else {
                 videoCapture = null
                 val capture = ImageCapture.Builder()
-                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                    // Uses the device's recent-frame ring buffer when supported; CameraX
+                    // falls back to minimize-latency on cameras without ZSL support.
+                    .setCaptureMode(ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG)
                     .setResolutionSelector(
                         ResolutionSelector.Builder()
                             .setAspectRatioStrategy(
@@ -699,12 +705,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun takePhoto() {
-        if (photoCaptureInProgress) return
         val capture = imageCapture ?: return
+        if (pendingPhotoCount >= MAX_PENDING_PHOTOS) {
+            // Keep the full queue visibly red until a completed save creates room.
+            showPhotoQueueFull()
+            return
+        }
+
+        val requestedAtMs = SystemClock.elapsedRealtime()
+        pendingPhotoCount += 1
         photoCaptureInProgress = true
-        setShutterActive(true)
-        binding.shutterButton.text = "拍照中"
+        // Lens/mode changes would rebind the camera and invalidate queued requests,
+        // but the shutter stays enabled for the next queued photo.
         setControlsEnabled(false)
+        showPhotoAccepted()
         val name = "SimpleCam_${timestamp()}"
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
@@ -717,29 +731,68 @@ class MainActivity : AppCompatActivity() {
             values,
         ).build()
 
+        Log.i(TAG, "Photo timing: $name requested")
         capture.takePicture(output, cameraExecutor, object : ImageCapture.OnImageSavedCallback {
             override fun onImageSaved(result: ImageCapture.OutputFileResults) {
+                Log.i(
+                    TAG,
+                    "Photo timing: $name saved in ${SystemClock.elapsedRealtime() - requestedAtMs} ms",
+                )
                 runOnUiThread {
-                    photoCaptureInProgress = false
-                    setShutterActive(false)
-                    updateShutterText()
-                    setControlsEnabled(true)
+                    completePhotoRequest()
                     binding.statusText.setText(R.string.status_photo_saved)
                 }
             }
 
             override fun onError(error: ImageCaptureException) {
-                Log.e(TAG, "Photo capture failed", error)
+                Log.e(
+                    TAG,
+                    "Photo timing: $name failed after ${SystemClock.elapsedRealtime() - requestedAtMs} ms",
+                    error,
+                )
                 runOnUiThread {
-                    photoCaptureInProgress = false
-                    setShutterActive(false)
-                    updateShutterText()
-                    setControlsEnabled(true)
+                    completePhotoRequest()
                     binding.statusText.setText(R.string.status_error)
                     Toast.makeText(this@MainActivity, error.message, Toast.LENGTH_LONG).show()
                 }
             }
         })
+    }
+
+    private fun showPhotoAccepted() {
+        photoShutterFlashToken += 1
+        val token = photoShutterFlashToken
+        if (pendingPhotoCount >= MAX_PENDING_PHOTOS) {
+            showPhotoQueueFull()
+            return
+        }
+        setShutterActive(true)
+        binding.shutterButton.text = "拍照中"
+        binding.root.postDelayed({
+            if (token == photoShutterFlashToken && pendingPhotoCount < MAX_PENDING_PHOTOS && !videoMode) {
+                setShutterActive(false)
+                updateShutterText()
+            }
+        }, PHOTO_SHUTTER_FLASH_MS)
+    }
+
+    private fun showPhotoQueueFull() {
+        photoShutterFlashToken += 1
+        setShutterActive(true)
+        binding.shutterButton.text = "保存中"
+    }
+
+    private fun completePhotoRequest() {
+        if (pendingPhotoCount > 0) pendingPhotoCount -= 1
+        photoCaptureInProgress = pendingPhotoCount > 0
+        if (pendingPhotoCount == 0) setControlsEnabled(true)
+        // A single saved file creates a queue slot, so the shutter becomes available
+        // immediately rather than waiting for every pending image to finish saving.
+        if (pendingPhotoCount < MAX_PENDING_PHOTOS && !videoMode) {
+            photoShutterFlashToken += 1
+            setShutterActive(false)
+            updateShutterText()
+        }
     }
 
     private fun toggleRecording() {
@@ -863,6 +916,8 @@ class MainActivity : AppCompatActivity() {
         const val TAG = "SimpleCam"
         const val LONG_PRESS_TIMEOUT_MS = 500L
         const val LENS_SWITCH_RESUME_DELAY_MS = 350L
+        const val MAX_PENDING_PHOTOS = 5
+        const val PHOTO_SHUTTER_FLASH_MS = 120L
         const val NANOS_PER_SECOND = 1_000_000_000L
         const val STATE_USE_FRONT_CAMERA = "use_front_camera"
         const val STATE_VIDEO_MODE = "video_mode"
