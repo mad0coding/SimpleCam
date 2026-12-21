@@ -11,41 +11,37 @@
         android:layout_height="0dp"
         android:contentDescription="相机取景画面"
         android:scaleType="fitCenter"
-        app:implementationMode="compatible"
-        app:layout_constraintBottom_toTopOf="@id/controlPanel"
-        app:layout_constraintDimensionRatio="3:4"
-        app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toTopOf="parent"
-        app:layout_constraintVertical_bias="0" />
+        app:implementationMode="compatible" />
+
+    <View
+        android:id="@+id/controlPanel"
+        android:layout_width="0dp"
+        android:layout_height="156dp"
+        android:background="@color/camera_panel" />
+
+    <!-- Extends the photo control surface through the unused 4:3 letterbox area. -->
+    <View
+        android:id="@+id/controlPanelExtension"
+        android:layout_width="0dp"
+        android:layout_height="0dp"
+        android:background="@color/camera_panel" />
 
     <TextView
         android:id="@+id/statusText"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginStart="16dp"
-        android:layout_marginTop="16dp"
         android:background="#A0000000"
         android:paddingHorizontal="12dp"
         android:paddingVertical="7dp"
         android:text="@string/status_starting_camera"
         android:textColor="@color/camera_text"
-        android:textSize="14sp"
-        app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toTopOf="parent" />
+        android:textSize="14sp" />
 
-    <!-- In photo mode the zoom selector occupies the gap below the 3:4 preview. -->
     <com.google.android.material.button.MaterialButtonToggleGroup
         android:id="@+id/zoomToggleGroup"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginBottom="12dp"
         android:alpha="0.82"
-        app:layout_constraintBottom_toTopOf="@id/controlPanel"
-        app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toBottomOf="@id/previewView"
-        app:layout_constraintVertical_bias="0.5"
         app:selectionRequired="true"
         app:singleSelection="true">
 
@@ -54,6 +50,10 @@
             style="@style/Widget.Material3.Button.OutlinedButton"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:ellipsize="none"
+            android:minWidth="0dp"
+            android:paddingHorizontal="20dp"
+            android:singleLine="true"
             android:text="0.5×" />
 
         <com.google.android.material.button.MaterialButton
@@ -61,6 +61,10 @@
             style="@style/Widget.Material3.Button.OutlinedButton"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:ellipsize="none"
+            android:minWidth="0dp"
+            android:paddingHorizontal="20dp"
+            android:singleLine="true"
             android:text="1×" />
 
         <com.google.android.material.button.MaterialButton
@@ -68,88 +72,62 @@
             style="@style/Widget.Material3.Button.OutlinedButton"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:ellipsize="none"
+            android:minWidth="0dp"
+            android:paddingHorizontal="20dp"
+            android:singleLine="true"
             android:text="2×" />
     </com.google.android.material.button.MaterialButtonToggleGroup>
 
-    <LinearLayout
-        android:id="@+id/controlPanel"
-        android:layout_width="0dp"
+    <com.google.android.material.button.MaterialButtonToggleGroup
+        android:id="@+id/captureToggleGroup"
+        android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:background="@color/camera_panel"
-        android:gravity="center_horizontal"
-        android:orientation="vertical"
-        android:padding="12dp"
-        app:layout_constraintBottom_toBottomOf="parent"
-        app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toStartOf="parent">
+        app:selectionRequired="true"
+        app:singleSelection="true">
 
-        <com.google.android.material.button.MaterialButtonToggleGroup
-            android:id="@+id/captureToggleGroup"
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/photoModeButton"
+            style="@style/Widget.Material3.Button.OutlinedButton"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            app:selectionRequired="true"
-            app:singleSelection="true">
+            android:text="拍照" />
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/photoModeButton"
-                style="@style/Widget.Material3.Button.OutlinedButton"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="拍照" />
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/videoModeButton"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="录像" />
+    </com.google.android.material.button.MaterialButtonToggleGroup>
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/videoModeButton"
-                style="@style/Widget.Material3.Button.OutlinedButton"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="录像" />
-        </com.google.android.material.button.MaterialButtonToggleGroup>
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/shutterButton"
+        android:layout_width="160dp"
+        android:layout_height="56dp"
+        android:backgroundTint="@color/shutter_tint"
+        android:text="拍照"
+        android:textSize="18sp" />
 
-        <androidx.constraintlayout.widget.ConstraintLayout
-            android:layout_width="match_parent"
-            android:layout_height="56dp"
-            android:layout_marginTop="10dp"
-            >
+    <ImageButton
+        android:id="@+id/settingsButton"
+        android:layout_width="52dp"
+        android:layout_height="52dp"
+        android:background="@drawable/bg_camera_switch"
+        android:contentDescription="打开设置"
+        android:padding="13dp"
+        android:scaleType="centerInside"
+        android:src="@drawable/ic_settings"
+        android:tint="@color/camera_text" />
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/shutterButton"
-                android:layout_width="160dp"
-                android:layout_height="56dp"
-                android:backgroundTint="@color/shutter_tint"
-                android:text="拍照"
-                android:textSize="18sp"
-                app:layout_constraintBottom_toBottomOf="parent"
-                app:layout_constraintEnd_toEndOf="parent"
-                app:layout_constraintStart_toStartOf="parent"
-                app:layout_constraintTop_toTopOf="parent" />
-
-            <ImageButton
-                android:id="@+id/settingsButton"
-                android:layout_width="52dp"
-                android:layout_height="52dp"
-                android:background="@drawable/bg_camera_switch"
-                android:contentDescription="打开设置"
-                android:padding="13dp"
-                android:scaleType="centerInside"
-                android:src="@drawable/ic_settings"
-                android:tint="@color/camera_text"
-                app:layout_constraintBottom_toBottomOf="parent"
-                app:layout_constraintStart_toStartOf="parent"
-                app:layout_constraintTop_toTopOf="parent" />
-
-            <ImageButton
-                android:id="@+id/cameraSwitchButton"
-                android:layout_width="52dp"
-                android:layout_height="52dp"
-                android:background="@drawable/bg_camera_switch"
-                android:contentDescription="切换前后摄像头"
-                android:padding="13dp"
-                android:scaleType="centerInside"
-                android:src="@drawable/ic_switch_camera"
-                android:tint="@color/camera_text"
-                app:layout_constraintBottom_toBottomOf="parent"
-                app:layout_constraintEnd_toEndOf="parent"
-                app:layout_constraintTop_toTopOf="parent" />
-        </androidx.constraintlayout.widget.ConstraintLayout>
-    </LinearLayout>
+    <ImageButton
+        android:id="@+id/cameraSwitchButton"
+        android:layout_width="52dp"
+        android:layout_height="52dp"
+        android:background="@drawable/bg_camera_switch"
+        android:contentDescription="切换前后摄像头"
+        android:padding="13dp"
+        android:scaleType="centerInside"
+        android:src="@drawable/ic_switch_camera"
+        android:tint="@color/camera_text" />
 </androidx.constraintlayout.widget.ConstraintLayout>

@@ -3,13 +3,17 @@ package com.simplecam
 import android.Manifest
 import android.content.Intent
 import android.content.ContentValues
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.hardware.display.DisplayManager
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.util.Log
 import android.view.KeyEvent
+import android.view.Surface
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -35,6 +39,8 @@ import androidx.camera.video.VideoCapture
 import androidx.camera.video.VideoRecordEvent
 import androidx.constraintlayout.widget.ConstraintSet
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.simplecam.databinding.ActivityMainBinding
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -49,6 +55,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cameraExecutor: ExecutorService
     private var cameraProvider: ProcessCameraProvider? = null
     private var camera: Camera? = null
+    private var previewUseCase: Preview? = null
     private var imageCapture: ImageCapture? = null
     private var videoCapture: VideoCapture<Recorder>? = null
     private var recording: Recording? = null
@@ -62,6 +69,28 @@ class MainActivity : AppCompatActivity() {
     private var resumeRecordingAfterLensSwitch = false
     private var volumeDownLongPressTriggered = false
     private val mainHandler = Handler(Looper.getMainLooper())
+    private lateinit var displayManager: DisplayManager
+    private var lastDisplayRotation = Surface.ROTATION_0
+    private val rotationPreferences by lazy {
+        getSharedPreferences(CameraPreferences.NAME, MODE_PRIVATE)
+    }
+    private var autoRotateEnabled = true
+    private var lockedRotation = Surface.ROTATION_0
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+
+        override fun onDisplayChanged(displayId: Int) {
+            if (autoRotateEnabled && ::binding.isInitialized && displayId == binding.root.display?.displayId) {
+                binding.root.post {
+                    hideStatusBar()
+                    updateModeLayout()
+                    updateUseCaseTargetRotation()
+                }
+            }
+        }
+    }
 
     private data class CapturePreset(
         val isVideo: Boolean,
@@ -97,10 +126,17 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        useFrontCamera = savedInstanceState?.getBoolean(STATE_USE_FRONT_CAMERA) ?: false
+        videoMode = savedInstanceState?.getBoolean(STATE_VIDEO_MODE) ?: false
+        selectedZoom = savedInstanceState?.getFloat(STATE_SELECTED_ZOOM) ?: 1f
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        refreshRotationPreference()
+        hideStatusBar()
 
+        displayManager = getSystemService(DisplayManager::class.java)
+        lastDisplayRotation = displayRotation()
         cameraExecutor = Executors.newSingleThreadExecutor()
         setUpControls()
         updateModeLayout()
@@ -113,8 +149,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setUpControls() = with(binding) {
-        photoModeButton.isChecked = true
-        zoomOneButton.isChecked = true
+        captureToggleGroup.check(if (videoMode) R.id.videoModeButton else R.id.photoModeButton)
+        zoomToggleGroup.check(
+            when (selectedZoom) {
+                0.5f -> R.id.zoomHalfButton
+                2f -> R.id.zoomTwoButton
+                else -> R.id.zoomOneButton
+            },
+        )
 
         cameraSwitchButton.setOnClickListener {
             if (recording != null) return@setOnClickListener
@@ -159,56 +201,182 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * A 3:4 photo frame and a 9:16 video frame cannot both fit above the controls
-     * on a portrait phone.  In video mode, extend the 9:16 preview underneath the
-     * supporting controls so it matches the recorded frame instead of cropping it.
-     */
+    /** Keeps the controls on the physical USB-C edge in all four display rotations. */
     private fun updateModeLayout() {
+        val rotation = displayRotation()
+        val isLandscape = rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270
+        // Verified on the connected A55: USB-C is bottom at 0°, right at 90°,
+        // top at 180°, and left at 270°.  These are physical-edge mappings.
+        val controlAtStart = rotation == Surface.ROTATION_270
         val constraints = ConstraintSet()
         constraints.clone(binding.root)
+        listOf(
+            R.id.previewView,
+            R.id.controlPanel,
+            R.id.controlPanelExtension,
+            R.id.statusText,
+            R.id.zoomToggleGroup,
+            R.id.captureToggleGroup,
+            R.id.shutterButton,
+            R.id.settingsButton,
+            R.id.cameraSwitchButton,
+        ).forEach { clearConstraints(constraints, it) }
+
         constraints.setDimensionRatio(
             R.id.previewView,
-            if (videoMode) "9:16" else "3:4",
-        )
-        constraints.clear(R.id.previewView, ConstraintSet.BOTTOM)
-        constraints.connect(
-            R.id.previewView,
-            ConstraintSet.BOTTOM,
-            if (videoMode) ConstraintSet.PARENT_ID else R.id.controlPanel,
-            if (videoMode) ConstraintSet.BOTTOM else ConstraintSet.TOP,
+            when {
+                isLandscape && videoMode -> "16:9"
+                isLandscape -> "4:3"
+                videoMode -> "9:16"
+                else -> "3:4"
+            },
         )
 
-        constraints.clear(R.id.zoomToggleGroup, ConstraintSet.TOP)
-        constraints.clear(R.id.zoomToggleGroup, ConstraintSet.BOTTOM)
-        if (videoMode) {
-            // Float the zoom presets just above the mode selector on the preview.
-            constraints.connect(
-                R.id.zoomToggleGroup,
-                ConstraintSet.BOTTOM,
-                R.id.controlPanel,
-                ConstraintSet.TOP,
-            )
-            constraints.setVerticalBias(R.id.zoomToggleGroup, 1f)
+        constraints.constrainWidth(R.id.previewView, 0)
+        constraints.constrainHeight(R.id.previewView, 0)
+        // The usable controls retain their fixed physical depth. A separate
+        // background extension fills any 4:3 letterbox gap without changing the
+        // preview's measured size.
+        constraints.constrainWidth(R.id.controlPanel, if (isLandscape) dp(208) else 0)
+        constraints.constrainHeight(R.id.controlPanel, if (isLandscape) 0 else dp(208))
+        constraints.constrainWidth(R.id.controlPanelExtension, 0)
+        constraints.constrainHeight(R.id.controlPanelExtension, 0)
+        constraints.constrainWidth(R.id.zoomToggleGroup, ConstraintSet.WRAP_CONTENT)
+        constraints.constrainWidth(R.id.captureToggleGroup, ConstraintSet.WRAP_CONTENT)
+        constraints.constrainWidth(R.id.shutterButton, if (isLandscape) dp(176) else dp(160))
+        constraints.constrainHeight(R.id.shutterButton, dp(56))
+
+        if (isLandscape) {
+            if (videoMode) {
+                // Video may extend below the control strip. The semi-transparent
+                // controls stay fixed while the viewfinder gets the full display.
+                constraints.connect(R.id.previewView, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START)
+                constraints.connect(R.id.previewView, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END)
+                constraints.connect(R.id.previewView, ConstraintSet.TOP, ConstraintSet.PARENT_ID, ConstraintSet.TOP)
+                constraints.connect(R.id.previewView, ConstraintSet.BOTTOM, ConstraintSet.PARENT_ID, ConstraintSet.BOTTOM)
+            } else if (controlAtStart) {
+                constraints.connect(R.id.previewView, ConstraintSet.START, R.id.controlPanel, ConstraintSet.END)
+                constraints.connect(R.id.previewView, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END)
+                constraints.setHorizontalBias(R.id.previewView, 1f)
+            } else {
+                constraints.connect(R.id.previewView, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START)
+                constraints.connect(R.id.previewView, ConstraintSet.END, R.id.controlPanel, ConstraintSet.START)
+                constraints.setHorizontalBias(R.id.previewView, 0f)
+            }
+            if (controlAtStart) {
+                constraints.connect(R.id.controlPanel, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START)
+            } else {
+                constraints.connect(R.id.controlPanel, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END)
+            }
+            constraints.connect(R.id.controlPanel, ConstraintSet.TOP, ConstraintSet.PARENT_ID, ConstraintSet.TOP)
+            constraints.connect(R.id.controlPanel, ConstraintSet.BOTTOM, ConstraintSet.PARENT_ID, ConstraintSet.BOTTOM)
+            if (!videoMode) {
+                constraints.connect(R.id.previewView, ConstraintSet.TOP, ConstraintSet.PARENT_ID, ConstraintSet.TOP)
+                constraints.connect(R.id.previewView, ConstraintSet.BOTTOM, ConstraintSet.PARENT_ID, ConstraintSet.BOTTOM)
+                constraints.connect(R.id.controlPanelExtension, ConstraintSet.TOP, ConstraintSet.PARENT_ID, ConstraintSet.TOP)
+                constraints.connect(R.id.controlPanelExtension, ConstraintSet.BOTTOM, ConstraintSet.PARENT_ID, ConstraintSet.BOTTOM)
+                if (controlAtStart) {
+                    constraints.connect(R.id.controlPanelExtension, ConstraintSet.START, R.id.controlPanel, ConstraintSet.END)
+                    constraints.connect(R.id.controlPanelExtension, ConstraintSet.END, R.id.previewView, ConstraintSet.START)
+                } else {
+                    constraints.connect(R.id.controlPanelExtension, ConstraintSet.START, R.id.previewView, ConstraintSet.END)
+                    constraints.connect(R.id.controlPanelExtension, ConstraintSet.END, R.id.controlPanel, ConstraintSet.START)
+                }
+            }
+
+            constraints.connect(R.id.settingsButton, ConstraintSet.START, R.id.controlPanel, ConstraintSet.START, dp(22))
+            constraints.connect(R.id.settingsButton, ConstraintSet.TOP, R.id.controlPanel, ConstraintSet.TOP, dp(16))
+            constraints.connect(R.id.cameraSwitchButton, ConstraintSet.END, R.id.controlPanel, ConstraintSet.END, dp(22))
+            constraints.connect(R.id.cameraSwitchButton, ConstraintSet.TOP, R.id.controlPanel, ConstraintSet.TOP, dp(16))
+            constraints.connect(R.id.zoomToggleGroup, ConstraintSet.START, R.id.controlPanel, ConstraintSet.START, dp(10))
+            constraints.connect(R.id.zoomToggleGroup, ConstraintSet.END, R.id.controlPanel, ConstraintSet.END, dp(10))
+            constraints.connect(R.id.zoomToggleGroup, ConstraintSet.TOP, R.id.settingsButton, ConstraintSet.BOTTOM, dp(20))
+            constraints.setHorizontalBias(R.id.zoomToggleGroup, 0.5f)
+            constraints.connect(R.id.captureToggleGroup, ConstraintSet.START, R.id.controlPanel, ConstraintSet.START, dp(10))
+            constraints.connect(R.id.captureToggleGroup, ConstraintSet.END, R.id.controlPanel, ConstraintSet.END, dp(10))
+            constraints.connect(R.id.captureToggleGroup, ConstraintSet.TOP, R.id.zoomToggleGroup, ConstraintSet.BOTTOM, dp(16))
+            constraints.setHorizontalBias(R.id.captureToggleGroup, 0.5f)
+            constraints.connect(R.id.shutterButton, ConstraintSet.START, R.id.controlPanel, ConstraintSet.START)
+            constraints.connect(R.id.shutterButton, ConstraintSet.END, R.id.controlPanel, ConstraintSet.END)
+            constraints.connect(R.id.shutterButton, ConstraintSet.BOTTOM, R.id.controlPanel, ConstraintSet.BOTTOM, dp(20))
+            if (controlAtStart) {
+                constraints.connect(R.id.statusText, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END, dp(16))
+            } else {
+                constraints.connect(R.id.statusText, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START, dp(16))
+            }
+            constraints.connect(R.id.statusText, ConstraintSet.TOP, ConstraintSet.PARENT_ID, ConstraintSet.TOP, dp(16))
         } else {
-            // The 3:4 photo preview leaves a dedicated gap for the zoom presets.
+            val reversePortrait = rotation == Surface.ROTATION_180
+            constraints.connect(R.id.controlPanel, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START)
+            constraints.connect(R.id.controlPanel, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END)
             constraints.connect(
-                R.id.zoomToggleGroup,
-                ConstraintSet.TOP,
-                R.id.previewView,
-                ConstraintSet.BOTTOM,
-            )
-            constraints.connect(
-                R.id.zoomToggleGroup,
-                ConstraintSet.BOTTOM,
                 R.id.controlPanel,
-                ConstraintSet.TOP,
+                if (reversePortrait) ConstraintSet.TOP else ConstraintSet.BOTTOM,
+                ConstraintSet.PARENT_ID,
+                if (reversePortrait) ConstraintSet.TOP else ConstraintSet.BOTTOM,
             )
-            constraints.setVerticalBias(R.id.zoomToggleGroup, 0.5f)
+            constraints.connect(R.id.previewView, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START)
+            constraints.connect(R.id.previewView, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END)
+            if (videoMode) {
+                constraints.connect(R.id.previewView, ConstraintSet.TOP, ConstraintSet.PARENT_ID, ConstraintSet.TOP)
+                constraints.connect(R.id.previewView, ConstraintSet.BOTTOM, ConstraintSet.PARENT_ID, ConstraintSet.BOTTOM)
+                constraints.setVerticalBias(R.id.previewView, if (reversePortrait) 1f else 0f)
+            } else if (reversePortrait) {
+                constraints.connect(R.id.previewView, ConstraintSet.TOP, R.id.controlPanel, ConstraintSet.BOTTOM)
+                constraints.connect(R.id.previewView, ConstraintSet.BOTTOM, ConstraintSet.PARENT_ID, ConstraintSet.BOTTOM)
+                constraints.setVerticalBias(R.id.previewView, 1f)
+            } else {
+                constraints.connect(R.id.previewView, ConstraintSet.TOP, ConstraintSet.PARENT_ID, ConstraintSet.TOP)
+                constraints.connect(R.id.previewView, ConstraintSet.BOTTOM, R.id.controlPanel, ConstraintSet.TOP)
+                constraints.setVerticalBias(R.id.previewView, 0f)
+            }
+            if (!videoMode) {
+                constraints.connect(R.id.controlPanelExtension, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START)
+                constraints.connect(R.id.controlPanelExtension, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END)
+                if (reversePortrait) {
+                    constraints.connect(R.id.controlPanelExtension, ConstraintSet.TOP, R.id.controlPanel, ConstraintSet.BOTTOM)
+                    constraints.connect(R.id.controlPanelExtension, ConstraintSet.BOTTOM, R.id.previewView, ConstraintSet.TOP)
+                } else {
+                    constraints.connect(R.id.controlPanelExtension, ConstraintSet.TOP, R.id.previewView, ConstraintSet.BOTTOM)
+                    constraints.connect(R.id.controlPanelExtension, ConstraintSet.BOTTOM, R.id.controlPanel, ConstraintSet.TOP)
+                }
+            }
+
+            constraints.connect(R.id.shutterButton, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START)
+            constraints.connect(R.id.shutterButton, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END)
+            constraints.connect(R.id.settingsButton, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START, dp(24))
+            constraints.connect(R.id.cameraSwitchButton, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END, dp(24))
+            constraints.connect(R.id.zoomToggleGroup, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START)
+            constraints.connect(R.id.zoomToggleGroup, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END)
+            constraints.connect(R.id.captureToggleGroup, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START)
+            constraints.connect(R.id.captureToggleGroup, ConstraintSet.END, ConstraintSet.PARENT_ID, ConstraintSet.END)
+            if (reversePortrait) {
+                constraints.connect(R.id.shutterButton, ConstraintSet.TOP, R.id.controlPanel, ConstraintSet.TOP, dp(12))
+                constraints.connect(R.id.settingsButton, ConstraintSet.TOP, R.id.controlPanel, ConstraintSet.TOP, dp(14))
+                constraints.connect(R.id.cameraSwitchButton, ConstraintSet.TOP, R.id.controlPanel, ConstraintSet.TOP, dp(14))
+                constraints.connect(R.id.captureToggleGroup, ConstraintSet.TOP, R.id.shutterButton, ConstraintSet.BOTTOM, dp(10))
+                constraints.connect(R.id.zoomToggleGroup, ConstraintSet.TOP, R.id.captureToggleGroup, ConstraintSet.BOTTOM, dp(10))
+                constraints.connect(R.id.statusText, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START, dp(16))
+                constraints.connect(R.id.statusText, ConstraintSet.BOTTOM, ConstraintSet.PARENT_ID, ConstraintSet.BOTTOM, dp(16))
+            } else {
+                constraints.connect(R.id.shutterButton, ConstraintSet.BOTTOM, R.id.controlPanel, ConstraintSet.BOTTOM, dp(12))
+                constraints.connect(R.id.settingsButton, ConstraintSet.BOTTOM, R.id.controlPanel, ConstraintSet.BOTTOM, dp(14))
+                constraints.connect(R.id.cameraSwitchButton, ConstraintSet.BOTTOM, R.id.controlPanel, ConstraintSet.BOTTOM, dp(14))
+                constraints.connect(R.id.captureToggleGroup, ConstraintSet.BOTTOM, R.id.shutterButton, ConstraintSet.TOP, dp(10))
+                constraints.connect(R.id.zoomToggleGroup, ConstraintSet.BOTTOM, R.id.captureToggleGroup, ConstraintSet.TOP, dp(10))
+                constraints.connect(R.id.statusText, ConstraintSet.START, ConstraintSet.PARENT_ID, ConstraintSet.START, dp(16))
+                constraints.connect(R.id.statusText, ConstraintSet.TOP, ConstraintSet.PARENT_ID, ConstraintSet.TOP, dp(16))
+            }
+            constraints.setHorizontalBias(R.id.zoomToggleGroup, 0.5f)
+            constraints.setHorizontalBias(R.id.captureToggleGroup, 0.5f)
+            constraints.setHorizontalBias(R.id.shutterButton, 0.5f)
         }
         constraints.applyTo(binding.root)
 
         binding.controlPanel.setBackgroundResource(
+            if (videoMode) android.R.color.transparent else R.color.camera_panel,
+        )
+        binding.controlPanelExtension.setBackgroundResource(
             if (videoMode) android.R.color.transparent else R.color.camera_panel,
         )
         val supportControlAlpha = if (videoMode) 0.65f else 1f
@@ -218,6 +386,92 @@ class MainActivity : AppCompatActivity() {
         binding.zoomToggleGroup.alpha = if (videoMode) 0.72f else 0.82f
         // The shutter remains completely opaque in either mode.
         binding.shutterButton.alpha = 1f
+    }
+
+    private fun clearConstraints(constraints: ConstraintSet, viewId: Int) {
+        constraints.clear(viewId, ConstraintSet.START)
+        constraints.clear(viewId, ConstraintSet.END)
+        constraints.clear(viewId, ConstraintSet.TOP)
+        constraints.clear(viewId, ConstraintSet.BOTTOM)
+    }
+
+    /** Leaves navigation available while keeping the viewfinder's 4:3 size symmetric. */
+    private fun hideStatusBar() {
+        WindowInsetsControllerCompat(window, binding.root).apply {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.statusBars())
+        }
+    }
+
+    /** Applies the setting saved by SettingsActivity without changing the current framing. */
+    private fun refreshRotationPreference() {
+        autoRotateEnabled = rotationPreferences.getBoolean(CameraPreferences.AUTO_ROTATE, true)
+        if (!autoRotateEnabled) {
+            lockedRotation = rotationPreferences.getInt(
+                CameraPreferences.LOCKED_ROTATION,
+                binding.root.display?.rotation ?: Surface.ROTATION_0,
+            )
+        }
+        if (recording == null) {
+            requestedOrientation = if (autoRotateEnabled) {
+                ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+            } else {
+                // SCREEN_ORIENTATION_LOCKED would lock whichever physical direction happens
+                // to be current during a cold start. Use the saved direction explicitly.
+                orientationForRotation(lockedRotation)
+            }
+        }
+    }
+
+    private fun orientationForRotation(rotation: Int): Int = when (rotation) {
+        Surface.ROTATION_90 -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        Surface.ROTATION_180 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
+        Surface.ROTATION_270 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+        else -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    private fun displayRotation(): Int = if (autoRotateEnabled) {
+        binding.root.display?.rotation ?: Surface.ROTATION_0
+    } else {
+        lockedRotation
+    }
+
+    private fun updateUseCaseTargetRotation() {
+        val rotation = displayRotation()
+        if (rotation == lastDisplayRotation) return
+        lastDisplayRotation = rotation
+        previewUseCase?.targetRotation = rotation
+        imageCapture?.targetRotation = rotation
+        videoCapture?.targetRotation = rotation
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // This also runs once after a cold start when a saved locked direction differs
+        // from the phone's current physical pose. Layout still uses lockedRotation.
+        binding.root.post {
+            hideStatusBar()
+            updateModeLayout()
+            updateUseCaseTargetRotation()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshRotationPreference()
+        hideStatusBar()
+        displayManager.registerDisplayListener(displayListener, mainHandler)
+        binding.root.post {
+            updateModeLayout()
+            updateUseCaseTargetRotation()
+        }
+    }
+
+    override fun onPause() {
+        displayManager.unregisterDisplayListener(displayListener)
+        super.onPause()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
@@ -327,6 +581,7 @@ class MainActivity : AppCompatActivity() {
     private fun bindCameraUseCases() {
         val provider = cameraProvider ?: return
         if (recording != null) return
+        val targetRotation = binding.previewView.display?.rotation ?: Surface.ROTATION_0
 
         val shouldUseUltraWide = cameraUsesUltraWide()
         val selector = if (shouldUseUltraWide) {
@@ -355,6 +610,7 @@ class MainActivity : AppCompatActivity() {
             .build()
         val preview = Preview.Builder()
             .setResolutionSelector(previewSelector)
+            .setTargetRotation(targetRotation)
             .build()
             .also {
             it.surfaceProvider = binding.previewView.surfaceProvider
@@ -362,6 +618,8 @@ class MainActivity : AppCompatActivity() {
 
         try {
             provider.unbindAll()
+            previewUseCase = preview
+            lastDisplayRotation = targetRotation
             applyZoomWhenStateAvailable = true
             camera = if (videoMode) {
                 imageCapture = null
@@ -369,6 +627,7 @@ class MainActivity : AppCompatActivity() {
                     .setQualitySelector(QualitySelector.from(Quality.FHD))
                     .build()
                 val capture = VideoCapture.withOutput(recorder)
+                    .also { it.targetRotation = targetRotation }
                 videoCapture = capture
                 provider.bindToLifecycle(this, selector, preview, capture)
             } else {
@@ -383,6 +642,7 @@ class MainActivity : AppCompatActivity() {
                             .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
                             .build(),
                     )
+                    .setTargetRotation(targetRotation)
                     .build()
                 imageCapture = capture
                 provider.bindToLifecycle(this, selector, preview, capture)
@@ -493,6 +753,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun startRecording() {
         val capture = videoCapture ?: return
+        // A recording keeps one fixed video orientation.  Unlock it once finalized.
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "SimpleCam_${timestamp()}")
             put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
@@ -533,6 +795,7 @@ class MainActivity : AppCompatActivity() {
                         }, LENS_SWITCH_RESUME_DELAY_MS)
                     } else {
                         resumeRecordingAfterLensSwitch = false
+                        refreshRotationPreference()
                         binding.statusText.setText(R.string.status_video_saved)
                         setShutterActive(false)
                         updateShutterText()
@@ -589,10 +852,20 @@ class MainActivity : AppCompatActivity() {
         cameraExecutor.shutdown()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean(STATE_USE_FRONT_CAMERA, useFrontCamera)
+        outState.putBoolean(STATE_VIDEO_MODE, videoMode)
+        outState.putFloat(STATE_SELECTED_ZOOM, selectedZoom)
+        super.onSaveInstanceState(outState)
+    }
+
     private companion object {
         const val TAG = "SimpleCam"
         const val LONG_PRESS_TIMEOUT_MS = 500L
         const val LENS_SWITCH_RESUME_DELAY_MS = 350L
         const val NANOS_PER_SECOND = 1_000_000_000L
+        const val STATE_USE_FRONT_CAMERA = "use_front_camera"
+        const val STATE_VIDEO_MODE = "video_mode"
+        const val STATE_SELECTED_ZOOM = "selected_zoom"
     }
 }
