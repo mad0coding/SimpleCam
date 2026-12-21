@@ -2,6 +2,7 @@ package com.simplecam
 
 import android.os.Bundle
 import android.view.Surface
+import android.view.WindowManager
 import androidx.appcompat.app.AppCompatActivity
 import com.simplecam.databinding.ActivitySettingsBinding
 
@@ -35,6 +36,25 @@ class SettingsActivity : AppCompatActivity() {
             preferences.edit()
                 .putBoolean(CameraPreferences.SWAP_VOLUME_KEYS, enabled)
                 .apply()
+        }
+        binding.keepScreenOnSwitch.isChecked = preferences.getBoolean(
+            CameraPreferences.KEEP_SCREEN_ON,
+            true,
+        )
+        applyKeepScreenOn(binding.keepScreenOnSwitch.isChecked)
+        binding.keepScreenOnSwitch.setOnCheckedChangeListener { _, enabled ->
+            preferences.edit()
+                .putBoolean(CameraPreferences.KEEP_SCREEN_ON, enabled)
+                .apply()
+            applyKeepScreenOn(enabled)
+        }
+    }
+
+    private fun applyKeepScreenOn(enabled: Boolean) {
+        if (enabled) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 }

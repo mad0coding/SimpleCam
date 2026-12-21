@@ -136,9 +136,9 @@ class MainActivity : AppCompatActivity() {
         selectedZoom = savedInstanceState?.getFloat(STATE_SELECTED_ZOOM) ?: 1f
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         refreshRotationPreference()
         refreshVolumeKeyPreference()
+        refreshKeepScreenOnPreference()
         hideStatusBar()
 
         displayManager = getSystemService(DisplayManager::class.java)
@@ -434,6 +434,15 @@ class MainActivity : AppCompatActivity() {
         swapVolumeKeys = rotationPreferences.getBoolean(CameraPreferences.SWAP_VOLUME_KEYS, false)
     }
 
+    /** Applies the shared screen-on setting whenever this activity becomes visible. */
+    private fun refreshKeepScreenOnPreference() {
+        if (rotationPreferences.getBoolean(CameraPreferences.KEEP_SCREEN_ON, true)) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
     private fun orientationForRotation(rotation: Int): Int = when (rotation) {
         Surface.ROTATION_90 -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         Surface.ROTATION_180 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
@@ -473,6 +482,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         refreshRotationPreference()
         refreshVolumeKeyPreference()
+        refreshKeepScreenOnPreference()
         hideStatusBar()
         displayManager.registerDisplayListener(displayListener, mainHandler)
         binding.root.post {
