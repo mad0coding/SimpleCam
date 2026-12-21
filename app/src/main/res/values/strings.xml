@@ -7,5 +7,6 @@
     <string name="status_photo_saved">照片已保存</string>
     <string name="status_video_saved">视频已保存</string>
     <string name="status_recording">正在录像</string>
+    <string name="status_recording_time">录像中 %1$s</string>
     <string name="status_error">相机发生错误</string>
 </resources>

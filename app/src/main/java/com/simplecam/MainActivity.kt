@@ -23,6 +23,9 @@ import androidx.camera.core.ZoomState
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.video.MediaStoreOutputOptions
 import androidx.camera.video.Quality
 import androidx.camera.video.QualitySelector
@@ -30,6 +33,7 @@ import androidx.camera.video.Recorder
 import androidx.camera.video.Recording
 import androidx.camera.video.VideoCapture
 import androidx.camera.video.VideoRecordEvent
+import androidx.constraintlayout.widget.ConstraintSet
 import androidx.core.content.ContextCompat
 import com.simplecam.databinding.ActivityMainBinding
 import java.text.SimpleDateFormat
@@ -99,6 +103,7 @@ class MainActivity : AppCompatActivity() {
 
         cameraExecutor = Executors.newSingleThreadExecutor()
         setUpControls()
+        updateModeLayout()
 
         if (hasCameraPermission()) {
             startCamera()
@@ -121,8 +126,15 @@ class MainActivity : AppCompatActivity() {
         }
         captureToggleGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked || recording != null) return@addOnButtonCheckedListener
+            val previousVideoMode = videoMode
             videoMode = checkedId == R.id.videoModeButton
             updateShutterText()
+            // Keep photo and video in separate CameraX sessions.  Binding all three
+            // use cases together forces the still image down to a low shared size.
+            if (videoMode != previousVideoMode) {
+                updateModeLayout()
+                bindCameraUseCases()
+            }
         }
         zoomToggleGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
@@ -145,6 +157,67 @@ class MainActivity : AppCompatActivity() {
         shutterButton.setOnClickListener {
             performShutterAction()
         }
+    }
+
+    /**
+     * A 3:4 photo frame and a 9:16 video frame cannot both fit above the controls
+     * on a portrait phone.  In video mode, extend the 9:16 preview underneath the
+     * supporting controls so it matches the recorded frame instead of cropping it.
+     */
+    private fun updateModeLayout() {
+        val constraints = ConstraintSet()
+        constraints.clone(binding.root)
+        constraints.setDimensionRatio(
+            R.id.previewView,
+            if (videoMode) "9:16" else "3:4",
+        )
+        constraints.clear(R.id.previewView, ConstraintSet.BOTTOM)
+        constraints.connect(
+            R.id.previewView,
+            ConstraintSet.BOTTOM,
+            if (videoMode) ConstraintSet.PARENT_ID else R.id.controlPanel,
+            if (videoMode) ConstraintSet.BOTTOM else ConstraintSet.TOP,
+        )
+
+        constraints.clear(R.id.zoomToggleGroup, ConstraintSet.TOP)
+        constraints.clear(R.id.zoomToggleGroup, ConstraintSet.BOTTOM)
+        if (videoMode) {
+            // Float the zoom presets just above the mode selector on the preview.
+            constraints.connect(
+                R.id.zoomToggleGroup,
+                ConstraintSet.BOTTOM,
+                R.id.controlPanel,
+                ConstraintSet.TOP,
+            )
+            constraints.setVerticalBias(R.id.zoomToggleGroup, 1f)
+        } else {
+            // The 3:4 photo preview leaves a dedicated gap for the zoom presets.
+            constraints.connect(
+                R.id.zoomToggleGroup,
+                ConstraintSet.TOP,
+                R.id.previewView,
+                ConstraintSet.BOTTOM,
+            )
+            constraints.connect(
+                R.id.zoomToggleGroup,
+                ConstraintSet.BOTTOM,
+                R.id.controlPanel,
+                ConstraintSet.TOP,
+            )
+            constraints.setVerticalBias(R.id.zoomToggleGroup, 0.5f)
+        }
+        constraints.applyTo(binding.root)
+
+        binding.controlPanel.setBackgroundResource(
+            if (videoMode) android.R.color.transparent else R.color.camera_panel,
+        )
+        val supportControlAlpha = if (videoMode) 0.65f else 1f
+        binding.captureToggleGroup.alpha = supportControlAlpha
+        binding.settingsButton.alpha = supportControlAlpha
+        binding.cameraSwitchButton.alpha = supportControlAlpha
+        binding.zoomToggleGroup.alpha = if (videoMode) 0.72f else 0.82f
+        // The shutter remains completely opaque in either mode.
+        binding.shutterButton.alpha = 1f
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
@@ -271,21 +344,49 @@ class MainActivity : AppCompatActivity() {
                 )
                 .build()
         }
-        val preview = Preview.Builder().build().also {
+        val previewSelector = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(
+                if (videoMode) {
+                    AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
+                } else {
+                    AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
+                },
+            )
+            .build()
+        val preview = Preview.Builder()
+            .setResolutionSelector(previewSelector)
+            .build()
+            .also {
             it.surfaceProvider = binding.previewView.surfaceProvider
         }
-        imageCapture = ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-            .build()
-        val recorder = Recorder.Builder()
-            .setQualitySelector(QualitySelector.from(Quality.HD))
-            .build()
-        videoCapture = VideoCapture.withOutput(recorder)
 
         try {
             provider.unbindAll()
             applyZoomWhenStateAvailable = true
-            camera = provider.bindToLifecycle(this, selector, preview, imageCapture, videoCapture)
+            camera = if (videoMode) {
+                imageCapture = null
+                val recorder = Recorder.Builder()
+                    .setQualitySelector(QualitySelector.from(Quality.FHD))
+                    .build()
+                val capture = VideoCapture.withOutput(recorder)
+                videoCapture = capture
+                provider.bindToLifecycle(this, selector, preview, capture)
+            } else {
+                videoCapture = null
+                val capture = ImageCapture.Builder()
+                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                    .setResolutionSelector(
+                        ResolutionSelector.Builder()
+                            .setAspectRatioStrategy(
+                                AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY,
+                            )
+                            .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+                            .build(),
+                    )
+                    .build()
+                imageCapture = capture
+                provider.bindToLifecycle(this, selector, preview, capture)
+            }
             boundToUltraWideCamera = shouldUseUltraWide
             camera?.cameraInfo?.zoomState?.observe(this) { state ->
                 updateZoomButtons(state)
@@ -408,10 +509,13 @@ class MainActivity : AppCompatActivity() {
             when (event) {
                 is VideoRecordEvent.Start -> {
                     resumeRecordingAfterLensSwitch = false
-                    binding.statusText.setText(R.string.status_recording)
+                    updateRecordingTime(0)
                     binding.shutterButton.text = "停止录像"
                     setShutterActive(true)
                     setControlsEnabled(false)
+                }
+                is VideoRecordEvent.Status -> {
+                    updateRecordingTime(event.recordingStats.recordedDurationNanos)
                 }
                 is VideoRecordEvent.Finalize -> {
                     val shouldResume = resumeRecordingAfterLensSwitch && !event.hasError()
@@ -453,6 +557,19 @@ class MainActivity : AppCompatActivity() {
         binding.shutterButton.text = if (videoMode) "开始录像" else "拍照"
     }
 
+    private fun updateRecordingTime(durationNanos: Long) {
+        val totalSeconds = durationNanos / NANOS_PER_SECOND
+        val seconds = totalSeconds % 60
+        val minutes = (totalSeconds / 60) % 60
+        val hours = totalSeconds / 3600
+        val duration = if (hours > 0) {
+            String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, seconds)
+        } else {
+            String.format(Locale.US, "%02d:%02d", minutes, seconds)
+        }
+        binding.statusText.text = getString(R.string.status_recording_time, duration)
+    }
+
     private fun setShutterActive(active: Boolean) {
         binding.shutterButton.isActivated = active
     }
@@ -476,5 +593,6 @@ class MainActivity : AppCompatActivity() {
         const val TAG = "SimpleCam"
         const val LONG_PRESS_TIMEOUT_MS = 500L
         const val LENS_SWITCH_RESUME_DELAY_MS = 350L
+        const val NANOS_PER_SECOND = 1_000_000_000L
     }
 }

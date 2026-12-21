@@ -12,10 +12,12 @@
         android:contentDescription="相机取景画面"
         android:scaleType="fitCenter"
         app:implementationMode="compatible"
-        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintBottom_toTopOf="@id/controlPanel"
+        app:layout_constraintDimensionRatio="3:4"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toTopOf="parent" />
+        app:layout_constraintTop_toTopOf="parent"
+        app:layout_constraintVertical_bias="0" />
 
     <TextView
         android:id="@+id/statusText"
@@ -32,7 +34,7 @@
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent" />
 
-    <!-- The zoom selector floats over the lower edge of the preview. -->
+    <!-- In photo mode the zoom selector occupies the gap below the 3:4 preview. -->
     <com.google.android.material.button.MaterialButtonToggleGroup
         android:id="@+id/zoomToggleGroup"
         android:layout_width="wrap_content"
@@ -42,6 +44,8 @@
         app:layout_constraintBottom_toTopOf="@id/controlPanel"
         app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/previewView"
+        app:layout_constraintVertical_bias="0.5"
         app:selectionRequired="true"
         app:singleSelection="true">
 
